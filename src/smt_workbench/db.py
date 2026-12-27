@@ -44,6 +44,16 @@ class Database:
             conn.executescript(SCHEMA)
 
     @contextmanager
+    def reader(self):
+        """Read-only connection without a write transaction."""
+        conn = sqlite3.connect(self.path, timeout=15)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
     def connect(self):
         conn = sqlite3.connect(self.path, timeout=15)
         conn.row_factory = sqlite3.Row

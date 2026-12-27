@@ -233,3 +233,27 @@ def test_naive_time_and_whitespace_review_rejected():
         Event.model_validate(event().model_dump() | {"occurred_at": "2026-01-01T00:00:00"})
     with pytest.raises(ValidationError):
         review(reason="   ")
+
+
+def test_inference_runs_outside_the_write_transaction(tmp_path):
+    import sqlite3
+
+    artifacts = tmp_path / "artifacts"
+    generate(artifacts, boards=2, prefix="fixture")
+    db = Database(tmp_path / "db.sqlite")
+    lock_free = []
+
+    def predictor(image, measurement):
+        other = sqlite3.connect(db.path, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            lock_free.append(True)
+        except sqlite3.OperationalError:
+            lock_free.append(False)
+        finally:
+            other.close()
+        return {"label": "false_call", "confidence": 0.75}
+
+    service = Workbench(db, artifacts, predictor)
+    complete(service)
+    assert lock_free == [True, True]

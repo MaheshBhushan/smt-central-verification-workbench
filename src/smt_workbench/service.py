@@ -59,13 +59,14 @@ class Workbench:
             ):
                 raise ValueError("image must be a PNG inside the artifact directory")
             import cv2
+            import numpy as np
 
-            if cv2.imread(str(resolved)) is None:
+            data = resolved.read_bytes()
+            if cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) is None:
                 raise ValueError("image cannot be decoded")
-            with resolved.open("rb") as image_file:
-                if image_file.read(8) != b"\x89PNG\r\n\x1a\n":
-                    raise ValueError("image is not a PNG")
-            if p.get("sha256") and hashlib.sha256(resolved.read_bytes()).hexdigest() != p["sha256"]:
+            if data[:8] != b"\x89PNG\r\n\x1a\n":
+                raise ValueError("image is not a PNG")
+            if p.get("sha256") and hashlib.sha256(data).hexdigest() != p["sha256"]:
                 raise ValueError("image checksum mismatch")
         if event.event_type == "measurement":
             import math
@@ -83,6 +84,9 @@ class Workbench:
     def ingest(self, event: Event, *, replay=False):
         body = canonical(event.model_dump(mode="json"))
         digest = hashlib.sha256(body.encode()).hexdigest()
+        # Image decoding, hashing and inference run before the write lock is taken. The result is
+        # only used if the state read inside the transaction still matches what it was computed from.
+        checked, predictions = self._precompute(event, digest)
         with self.db.connect() as c:
             old = c.execute("SELECT * FROM events WHERE event_id=?", (event.event_id,)).fetchone()
             if old:
@@ -94,20 +98,20 @@ class Workbench:
                     return {"status": "quarantined", "reason": old["reason"], "event_id": event.event_id}
                 c.execute("UPDATE events SET attempts=attempts+1 WHERE event_id=?", (event.event_id,))
             else:
-                self.validate(event)
+                self._validated(event, checked)
                 c.execute(
                     "INSERT INTO events(event_id,digest,body,status) VALUES(?,?,?,'pending')",
                     (event.event_id, digest, body),
                 )
             if replay:
-                self.validate(event)
+                self._validated(event, checked)
             before = c.execute(
                 "SELECT state FROM boards WHERE run_id=? AND board_id=?", (event.run_id, event.board_id)
             ).fetchone()
             # Savepoint preserves the journal while rolling back every failed projection.
             c.execute("SAVEPOINT projection")
             try:
-                self._apply(c, event)
+                self._apply(c, event, predictions)
             except Dependency as exc:
                 c.execute("ROLLBACK TO projection")
                 c.execute(
@@ -137,6 +141,52 @@ class Workbench:
             )
         return {"status": "applied", "event_id": event.event_id}
 
+    def _validated(self, event, checked):
+        """Raise what validate() raises, using the outcome computed before the transaction if any."""
+        if checked is None:
+            self.validate(event)
+        elif checked is not True:
+            raise checked
+
+    def _precompute(self, event, digest):
+        """Read-only look at the stored state; returns (validation outcome or None, {input: prediction})."""
+        with self.db.reader() as c:
+            old = c.execute("SELECT digest,status FROM events WHERE event_id=?", (event.event_id,)).fetchone()
+            if old and (old["digest"] != digest or old["status"] == "applied"):
+                return None, {}  # conflict or duplicate: never validated
+            try:
+                self.validate(event)
+                checked = True
+            except ValueError as exc:
+                return exc, {}
+            if event.event_type not in ("aoi", "measurement") or self.predictor is None:
+                return checked, {}
+            site = c.execute(
+                "SELECT image_path,measurement FROM sites WHERE run_id=? AND board_id=? AND site_id=?",
+                (event.run_id, event.board_id, event.payload["site_id"]),
+            ).fetchone()
+        if site is None:
+            return checked, {}
+        if event.event_type == "aoi":
+            image_path, measurement = event.payload["image_path"], site["measurement"]
+        else:
+            image_path, measurement = site["image_path"], self._measurement_json(event)
+        if image_path is None or measurement is None:
+            return checked, {}
+        return checked, {(image_path, measurement): self._predict(image_path, measurement)}
+
+    @staticmethod
+    def _measurement_json(e):
+        return canonical(
+            {k: e.payload[k] for k in ("height_mm", "volume_mm3", "coplanarity_mm") if k in e.payload}
+        )
+
+    def _predict(self, image_path, measurement):
+        try:
+            return self.predictor(self.artifact_root / image_path, json.loads(measurement))
+        except (ValueError, OSError):
+            return {"label": "unavailable", "status": "error", "reason": "Local inference failed"}
+
     @staticmethod
     def _audit(c, run_id, board_id, action, reference_id, detail):
         c.execute(
@@ -144,7 +194,7 @@ class Workbench:
             (run_id, board_id, action, reference_id, detail),
         )
 
-    def _apply(self, c, e):
+    def _apply(self, c, e, predictions=None):
         key = (e.run_id, e.board_id)
         b = c.execute("SELECT * FROM boards WHERE run_id=? AND board_id=?", key).fetchone()
         identity = (e.line_id, e.buffer_id, e.slot_id, e.occupancy_id)
@@ -191,13 +241,7 @@ class Workbench:
         field = "image_path" if e.event_type == "aoi" else "measurement"
         if s[field] is not None:
             raise Conflict("site modality already recorded under another event_id")
-        value = (
-            e.payload["image_path"]
-            if field == "image_path"
-            else canonical(
-                {k: e.payload[k] for k in ("height_mm", "volume_mm3", "coplanarity_mm") if k in e.payload}
-            )
-        )
+        value = e.payload["image_path"] if field == "image_path" else self._measurement_json(e)
         c.execute(
             f"UPDATE sites SET {field}=? WHERE run_id=? AND board_id=? AND site_id=?", (value, *site_key)
         )
@@ -208,16 +252,10 @@ class Workbench:
             if self.predictor is None:
                 prediction = {"label": "unavailable", "status": "unavailable", "reason": "No model loaded"}
             else:
-                try:
-                    prediction = self.predictor(
-                        self.artifact_root / updated["image_path"], json.loads(updated["measurement"])
-                    )
-                except (ValueError, OSError):
-                    prediction = {
-                        "label": "unavailable",
-                        "status": "error",
-                        "reason": "Local inference failed",
-                    }
+                inputs = (updated["image_path"], updated["measurement"])
+                prediction = (predictions or {}).get(inputs)
+                if prediction is None:
+                    prediction = self._predict(*inputs)
             c.execute(
                 "UPDATE sites SET prediction=? WHERE run_id=? AND board_id=? AND site_id=?",
                 (canonical(prediction), *site_key),
